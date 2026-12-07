@@ -54,7 +54,7 @@ class PayablesListAPI(APIView):
                 params = []
 
                 if view_type == "payouts":
-                    where_clauses.append("(a.payout_amount > 0 OR a.payment_status = 'PAID')")
+                    where_clauses.append("(a.payout_amount > 0 OR a.payout_status IN ('PENDING', 'PAID'))")
                 elif view_type == "refunds":
                     where_clauses.append("(a.refund_amount > 0 OR a.payment_status IN ('PENDING_REFUND', 'REFUNDED') OR a.status = 'CANCELLED')")
 
@@ -325,7 +325,7 @@ class NutritionistPayablesHistoryAPI(APIView):
                 if payout_st == "PAID":
                     paid_payout_total += payout
                     paid_payout_count += 1
-                else:
+                elif payout_st == "PENDING":
                     pending_payout_total += payout
                     pending_payout_count += 1
 
