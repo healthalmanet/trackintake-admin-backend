@@ -102,7 +102,8 @@ class ApprovalsListAPI(APIView):
                         hp.city, hp.country,
                         (SELECT COUNT(*) FROM nutritionist_patientassignment WHERE nutritionist_id = u.id) as assigned_patients_count,
                         (SELECT COUNT(*) FROM appointments_appointment WHERE nutritionist_id = u.id) as total_appointments_count,
-                        hp.gender, hp.date_of_birth, hp.height_cm, hp.weight_kg, hp.diet_type, hp.activity_level, hp.goal
+                        hp.gender, hp.date_of_birth, hp.height_cm, hp.weight_kg, hp.diet_type, hp.activity_level, hp.goal,
+                        hp.state
                     FROM nutritionist_nutritionistprofile np
                     JOIN user_user u ON np.user_id = u.id
                     LEFT JOIN "userProfile_userprofile" hp ON u.id = hp.user_id
@@ -243,6 +244,7 @@ class ApprovalsListAPI(APIView):
                     "additional_certifications": r[37] or "",
                     "profile_photo": build_cloudinary_url(r[38]),
                     "city": r[39] or "",
+                    "state": r[50] or "",
                     "country": r[40] or "",
                     "gender": r[43] or "",
                     "assigned_patients_count": r[41] or 0,
@@ -252,6 +254,7 @@ class ApprovalsListAPI(APIView):
                     "payments": payments_by_user.get(r[1], []),
                     "health_profile": {
                         "city": r[39] or "",
+                        "state": r[50] or "",
                         "country": r[40] or "",
                         "gender": r[43] or "",
                         "date_of_birth": r[44].isoformat() if r[44] else None,

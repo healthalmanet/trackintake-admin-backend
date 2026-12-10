@@ -160,7 +160,8 @@ class UserListCreateView(APIView):
                 hp.city,
                 (SELECT pl.name FROM subscriptions_usersubscription us 
                  JOIN subscriptions_plan pl ON us.plan_id = pl.id 
-                 WHERE us.user_id = u.id AND us.is_active = true LIMIT 1) as plan_name
+                 WHERE us.user_id = u.id AND us.is_active = true LIMIT 1) as plan_name,
+                hp.state
             FROM user_user u
             LEFT JOIN "userProfile_userprofile" hp ON u.id = hp.user_id
             LEFT JOIN nutritionist_nutritionistprofile np ON u.id = np.user_id
@@ -213,6 +214,7 @@ class UserListCreateView(APIView):
                 "is_admin": bool(r[9]),
                 "city": r[10],
                 "plan": r[11],
+                "state": r[12] or "",
             })
 
         total_pages = max(1, (total + page_size - 1) // page_size)
@@ -308,7 +310,7 @@ class UserDetailView(APIView):
                            city, country, gender, date_of_birth, occupation,
                            is_diabetic, is_hypertensive, has_heart_condition, has_thyroid_disorder,
                            has_arthritis, has_gastric_issues, other_chronic_condition, family_history,
-                           is_pregnant, is_breastfeeding
+                           is_pregnant, is_breastfeeding, state
                     FROM "userProfile_userprofile"
                     WHERE user_id = %s;
                 """, [user_id])
@@ -338,6 +340,7 @@ class UserDetailView(APIView):
                         "family_history": hp[19] or "",
                         "is_pregnant": bool(hp[20]),
                         "is_breastfeeding": bool(hp[21]),
+                        "state": hp[22] or "",
                     }
 
                 # 3. Nutritionist Profile
@@ -564,9 +567,15 @@ class UserDetailView(APIView):
 
                 # 2. Update or Insert Health Profile if health fields provided
                 health_data = data.get("health_profile") or data
+                hp_float_fields = {"height_cm", "weight_kg"}
+                hp_bool_fields = {
+                    "is_diabetic", "is_hypertensive", "has_heart_condition",
+                    "has_thyroid_disorder", "has_arthritis", "has_gastric_issues",
+                    "is_pregnant", "is_breastfeeding"
+                }
                 hp_fields = [
                     "height_cm", "weight_kg", "diet_type", "allergies", "goal", "activity_level",
-                    "city", "country", "gender", "occupation", "is_diabetic", "is_hypertensive",
+                    "city", "state", "country", "gender", "occupation", "is_diabetic", "is_hypertensive",
                     "has_heart_condition", "has_thyroid_disorder", "has_arthritis", "has_gastric_issues",
                     "other_chronic_condition", "family_history"
                 ]
@@ -574,8 +583,24 @@ class UserDetailView(APIView):
                 hp_params = []
                 for f in hp_fields:
                     if f in health_data:
+                        val = health_data[f]
+                        if f in hp_float_fields:
+                            if val in ("", None, "null", "None"):
+                                val = None
+                            else:
+                                try:
+                                    val = float(val)
+                                except (ValueError, TypeError):
+                                    val = None
+                        elif f in hp_bool_fields:
+                            if isinstance(val, str):
+                                val = val.lower() in ("true", "1", "yes")
+                            else:
+                                val = bool(val)
+                        elif val is None:
+                            val = ""
                         hp_updates.append(f)
-                        hp_params.append(health_data[f])
+                        hp_params.append(val)
 
                 if hp_updates:
                     # Check if health profile exists
@@ -592,7 +617,16 @@ class UserDetailView(APIView):
                         cursor.execute(q, [user_id] + hp_params)
 
                 # 3. Update Nutritionist Profile if nutritionist fields provided
-                nutri_data = data.get("nutritionist_profile") or data
+                nutri_data = dict(data.get("nutritionist_profile") or data)
+                if "nutritionist_type" in data and "nutritionist_type" not in nutri_data:
+                    nutri_data["nutritionist_type"] = data["nutritionist_type"]
+
+                cursor.execute("SELECT nutritionist_type FROM nutritionist_nutritionistprofile WHERE user_id = %s;", [user_id])
+                prev_np_row = cursor.fetchone()
+                prev_type = str(prev_np_row[0] or "").strip().lower() if prev_np_row else ""
+
+                np_int_fields = {"years_of_experience"}
+                np_float_fields = {"online_price", "offline_price"}
                 np_fields = [
                     "nutritionist_type", "is_verified", "years_of_experience", "qualification",
                     "online_price", "offline_price", "professional_title", "professional_bio",
@@ -602,13 +636,28 @@ class UserDetailView(APIView):
                 np_params = []
                 for f in np_fields:
                     if f in nutri_data:
+                        val = nutri_data[f]
+                        if f in np_int_fields:
+                            if val in ("", None, "null", "None"):
+                                val = 0
+                            else:
+                                try:
+                                    val = int(float(val))
+                                except (ValueError, TypeError):
+                                    val = 0
+                        elif f in np_float_fields:
+                            if val in ("", None, "null", "None"):
+                                val = 0.0
+                            else:
+                                try:
+                                    val = float(val)
+                                except (ValueError, TypeError):
+                                    val = 0.0
                         np_updates.append(f)
-                        np_params.append(nutri_data[f])
+                        np_params.append(val)
 
                 if np_updates:
-                    cursor.execute("SELECT id FROM nutritionist_nutritionistprofile WHERE user_id = %s;", [user_id])
-                    row = cursor.fetchone()
-                    if row:
+                    if prev_np_row:
                         set_clauses = [f"{f} = %s" for f in np_updates]
                         q = f"UPDATE nutritionist_nutritionistprofile SET {', '.join(set_clauses)} WHERE user_id = %s;"
                         cursor.execute(q, np_params + [user_id])
@@ -617,6 +666,27 @@ class UserDetailView(APIView):
                         placeholders = ", ".join(["%s"] * len(cols))
                         q = f"INSERT INTO nutritionist_nutritionistprofile ({', '.join(cols)}) VALUES ({placeholders});"
                         cursor.execute(q, [user_id] + np_params)
+
+                # Auto-sync platform fees when Admin converts nutritionist_type (inhouse <-> expert)
+                new_type = str(nutri_data.get("nutritionist_type") or "").strip().lower()
+                if new_type in ("inhouse", "expert") and new_type != prev_type:
+                    cursor.execute("""
+                        SELECT online_price, offline_price, expert_fixed_pricing_enabled, expert_online_price, expert_offline_price
+                        FROM nutritionist_inhousepricingconfig
+                        LIMIT 1;
+                    """)
+                    cfg = cursor.fetchone()
+                    if cfg:
+                        if new_type == "inhouse":
+                            cursor.execute(
+                                "UPDATE nutritionist_nutritionistprofile SET online_price = %s, offline_price = %s WHERE user_id = %s;",
+                                [cfg[0], cfg[1], user_id]
+                            )
+                        elif new_type == "expert" and bool(cfg[2]):
+                            cursor.execute(
+                                "UPDATE nutritionist_nutritionistprofile SET online_price = %s, offline_price = %s WHERE user_id = %s;",
+                                [cfg[3], cfg[4], user_id]
+                            )
 
             return Response({
                 "status": "success",
@@ -649,7 +719,7 @@ class UserHealthProfileAPI(APIView):
             SELECT user_id, date_of_birth, country, mobile_number, gender, occupation,
                    height_cm, weight_kg, activity_level, goal, diet_type, allergies,
                    is_diabetic, is_hypertensive, has_heart_condition, has_thyroid_disorder,
-                   has_arthritis, has_gastric_issues, is_pregnant, is_breastfeeding, city
+                   has_arthritis, has_gastric_issues, is_pregnant, is_breastfeeding, city, state
             FROM "userProfile_userprofile"
             WHERE user_id = %s
             LIMIT 1;
@@ -683,6 +753,7 @@ class UserHealthProfileAPI(APIView):
             "is_pregnant": bool(r[18]),
             "is_breastfeeding": bool(r[19]),
             "city": r[20],
+            "state": r[21] or "",
         })
 
 
@@ -695,9 +766,11 @@ class NutritionistListAPIView(APIView):
                 np.id, np.nutritionist_type, np.is_virtual_enabled, np.is_verified,
                 np.online_price, np.offline_price, np.years_of_experience, np.qualification,
                 np.registration_number, np.offline_location,
-                (SELECT COUNT(*) FROM nutritionist_patientassignment WHERE nutritionist_id = u.id) as patient_count
+                (SELECT COUNT(*) FROM nutritionist_patientassignment WHERE nutritionist_id = u.id) as patient_count,
+                COALESCE(hp.city, ''), COALESCE(hp.state, '')
             FROM user_user u
             LEFT JOIN nutritionist_nutritionistprofile np ON u.id = np.user_id
+            LEFT JOIN "userProfile_userprofile" hp ON u.id = hp.user_id
             WHERE LOWER(u.role) = 'nutritionist'
             ORDER BY u.id DESC;
         """
@@ -721,7 +794,9 @@ class NutritionistListAPIView(APIView):
                 "qualification": r[10],
                 "registration_number": r[11],
                 "offline_location": r[12],
-                "patient_count": r[13] or 0
+                "patient_count": r[13] or 0,
+                "city": r[14] or "",
+                "state": r[15] or "",
             })
 
         return Response({"status": "success", "count": len(results), "data": results})
