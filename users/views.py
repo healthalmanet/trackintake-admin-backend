@@ -95,6 +95,8 @@ class UserListCreateView(APIView):
         role = request.query_params.get("role", "").strip()
         status_filter = request.query_params.get("status", "").strip()
         date_filter = request.query_params.get("date", "").strip()
+        date_from = request.query_params.get("date_from", "").strip()
+        date_to = request.query_params.get("date_to", "").strip()
         month_filter = request.query_params.get("month", "").strip()
         year_filter = request.query_params.get("year", "").strip()
         city_filter = request.query_params.get("city", "").strip()
@@ -124,7 +126,16 @@ class UserListCreateView(APIView):
         elif status_filter.lower() == "inactive":
             where.append("u.is_active = false")
 
-        if date_filter:
+        if date_from and date_to:
+            where.append("DATE(u.date_joined) BETWEEN %s AND %s")
+            params.extend([date_from, date_to])
+        elif date_from:
+            where.append("DATE(u.date_joined) >= %s")
+            params.append(date_from)
+        elif date_to:
+            where.append("DATE(u.date_joined) <= %s")
+            params.append(date_to)
+        elif date_filter:
             where.append("DATE(u.date_joined) = %s")
             params.append(date_filter)
         elif month_filter and year_filter:

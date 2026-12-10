@@ -20,6 +20,8 @@ class ApprovalsListAPI(APIView):
             category = request.query_params.get("category", "all").strip().lower()  # all, nutritionist, patient, price
             status_filter = request.query_params.get("status", "all").strip().lower()  # all, pending, approved
             search = request.query_params.get("search", "").strip()
+            date_from = request.query_params.get("date_from", "").strip()
+            date_to = request.query_params.get("date_to", "").strip()
             page = max(1, int(request.query_params.get("page", 1)))
             page_size = max(1, min(100, int(request.query_params.get("page_size", 15))))
             offset = (page - 1) * page_size
@@ -63,6 +65,16 @@ class ApprovalsListAPI(APIView):
                     where_clauses.append("LOWER(np.nutritionist_type) = 'expert'")
                 elif category == "price":
                     where_clauses.append("(LOWER(np.price_approval_status) = 'pending' OR np.pending_online_price IS NOT NULL)")
+
+                if date_from and date_to:
+                    where_clauses.append("DATE(np.created_at) BETWEEN %s AND %s")
+                    params.extend([date_from, date_to])
+                elif date_from:
+                    where_clauses.append("DATE(np.created_at) >= %s")
+                    params.append(date_from)
+                elif date_to:
+                    where_clauses.append("DATE(np.created_at) <= %s")
+                    params.append(date_to)
 
                 if search:
                     where_clauses.append("""

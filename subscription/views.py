@@ -113,6 +113,8 @@ class SubscriptionUsageAPI(APIView):
         status_filter = request.query_params.get("status", "").strip()
         plan_filter = request.query_params.get("plan", "").strip()
         date = request.query_params.get("date", "").strip()
+        date_from = request.query_params.get("date_from", "").strip()
+        date_to = request.query_params.get("date_to", "").strip()
         month = request.query_params.get("month", "").strip()
         year = request.query_params.get("year", "").strip()
         page = int(request.query_params.get("page", 1))
@@ -130,7 +132,16 @@ class SubscriptionUsageAPI(APIView):
             where.append("p.plan_id = %s")
             params.append(int(plan_filter))
 
-        if date:
+        if date_from and date_to:
+            where.append("DATE(p.created_at) BETWEEN %s AND %s")
+            params.extend([date_from, date_to])
+        elif date_from:
+            where.append("DATE(p.created_at) >= %s")
+            params.append(date_from)
+        elif date_to:
+            where.append("DATE(p.created_at) <= %s")
+            params.append(date_to)
+        elif date:
             where.append("DATE(p.created_at) = %s")
             params.append(date)
         elif month and year:
@@ -237,12 +248,23 @@ class SubscriptionUsageAPI(APIView):
 class PaymentAnalyticsAPI(APIView):
     def get(self, request):
         date = request.query_params.get("date")
+        date_from = request.query_params.get("date_from")
+        date_to = request.query_params.get("date_to")
         month = request.query_params.get("month")
         year = request.query_params.get("year")
 
         where = ["1=1"]
         params = []
-        if date:
+        if date_from and date_to:
+            where.append("DATE(created_at) BETWEEN %s AND %s")
+            params.extend([date_from, date_to])
+        elif date_from:
+            where.append("DATE(created_at) >= %s")
+            params.append(date_from)
+        elif date_to:
+            where.append("DATE(created_at) <= %s")
+            params.append(date_to)
+        elif date:
             where.append("DATE(created_at) = %s")
             params.append(date)
         elif month and year:
