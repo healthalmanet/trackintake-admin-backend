@@ -384,6 +384,45 @@ class UserDetailView(APIView):
                     cursor.execute("SELECT COUNT(*) FROM appointments_appointment WHERE nutritionist_id = %s;", [user_id])
                     total_appointments_count = cursor.fetchone()[0] or 0
 
+                    is_inhouse = str(np[1] or "inhouse").lower() == "inhouse"
+                    if is_inhouse:
+                        cursor.execute("""
+                            SELECT id, title, description, duration_days, price, features, included_consultations, is_active, is_inhouse_static,
+                                   (SELECT COUNT(*) FROM nutritionist_nutritionistpackagepurchase pp WHERE pp.package_id = p.id AND pp.nutritionist_id = %s AND pp.payment_status = 'PAID')
+                            FROM nutritionist_nutritionistpackage p
+                            WHERE p.is_inhouse_static = true
+                            ORDER BY p.is_active DESC, p.price ASC;
+                        """, [user_id])
+                    else:
+                        cursor.execute("""
+                            SELECT id, title, description, duration_days, price, features, included_consultations, is_active, is_inhouse_static,
+                                   (SELECT COUNT(*) FROM nutritionist_nutritionistpackagepurchase pp WHERE pp.package_id = p.id AND pp.payment_status = 'PAID')
+                            FROM nutritionist_nutritionistpackage p
+                            WHERE p.nutritionist_id = %s AND p.is_inhouse_static = false
+                            ORDER BY p.is_active DESC, p.price ASC;
+                        """, [user_id])
+                    pkg_rows = cursor.fetchall()
+                    packages_list = []
+                    for pr in pkg_rows:
+                        feats = pr[5]
+                        if isinstance(feats, str):
+                            try:
+                                feats = json.loads(feats)
+                            except Exception:
+                                feats = []
+                        packages_list.append({
+                            "id": pr[0],
+                            "title": pr[1],
+                            "description": pr[2] or "",
+                            "duration_days": int(pr[3] or 30),
+                            "price": float(pr[4] or 0),
+                            "features": feats if isinstance(feats, list) else [],
+                            "included_consultations": int(pr[6] or 0),
+                            "is_active": bool(pr[7]),
+                            "is_inhouse_static": bool(pr[8]),
+                            "purchase_count": pr[9] or 0,
+                        })
+
                     nutritionist_profile = {
                         "id": np[0],
                         "nutritionist_type": np[1] or "inhouse",
@@ -425,6 +464,7 @@ class UserDetailView(APIView):
                         "updated_at": np[31].isoformat() if np[31] else None,
                         "assigned_patients_count": assigned_patients_count,
                         "total_appointments_count": total_appointments_count,
+                        "packages": packages_list,
                     }
 
                 # 4. Subscriptions

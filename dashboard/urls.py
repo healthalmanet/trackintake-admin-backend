@@ -18,17 +18,20 @@ from .progress_views import ProgressLogsAPI
 from .payables_views import PayablesListAPI, PayableDetailUpdateAPI, NutritionistPayablesHistoryAPI, BulkPayableActionAPI
 from .approvals_views import ApprovalsListAPI, ApprovalActionAPI
 from .settings_views import InhousePricingSettingsAPI, PractitionerPricingUpdateAPI
+from .package_views import AdminPackagesListCreateAPI, AdminPackageDetailAPI
 from .assignment_views import PatientAssignmentListAPI, BatchAssignPatientsAPI, UnassignPatientAPI
 
 urlpatterns = [
     path("overview/", DashboardOverviewAPI.as_view()),
     path("settings/inhouse-pricing/", InhousePricingSettingsAPI.as_view(), name="settings-inhouse-pricing"),
     path("settings/practitioner/<int:pk>/", PractitionerPricingUpdateAPI.as_view(), name="settings-practitioner-pricing"),
+    path("packages/", AdminPackagesListCreateAPI.as_view(), name="admin-packages-list-create"),
+    path("packages/<int:pk>/", AdminPackageDetailAPI.as_view(), name="admin-package-detail"),
     path("assignments/", PatientAssignmentListAPI.as_view(), name="assignments-list"),
     path("assignments/batch-assign/", BatchAssignPatientsAPI.as_view(), name="assignments-batch-assign"),
     path("assignments/unassign/", UnassignPatientAPI.as_view(), name="assignments-unassign"),
     path("payables/", PayablesListAPI.as_view()),
-    path("payables/<int:pk>/", PayableDetailUpdateAPI.as_view()),
+    path("payables/<str:pk>/", PayableDetailUpdateAPI.as_view()),
     path("payables/nutritionist/<int:nutri_id>/", NutritionistPayablesHistoryAPI.as_view()),
     path("payables/bulk-action/", BulkPayableActionAPI.as_view()),
     path("approvals/", ApprovalsListAPI.as_view()),

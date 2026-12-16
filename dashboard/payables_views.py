@@ -15,6 +15,7 @@ class PayablesListAPI(APIView):
     def get(self, request):
         try:
             view_type = request.query_params.get("type", "all").strip().lower()  # all, payouts, refunds
+            source_filter = request.query_params.get("source", "all").strip().lower()  # all, appointments, packages
             status_filter = request.query_params.get("status", "all").strip().upper()
             search = request.query_params.get("search", "").strip()
             date_from = request.query_params.get("date_from", "").strip()
@@ -24,7 +25,7 @@ class PayablesListAPI(APIView):
             offset = (page - 1) * page_size
 
             with connection.cursor() as cursor:
-                # 1. Executive Metrics
+                # 1. Executive Metrics (Appointments + Paid Packages)
                 cursor.execute("""
                     SELECT 
                         COUNT(*) FILTER (WHERE payout_status = 'PENDING' OR (payment_status = 'PAID' AND (payout_status IS NULL OR payout_status = 'PENDING'))) as pending_payouts_count,
@@ -39,138 +40,206 @@ class PayablesListAPI(APIView):
                     FROM appointments_appointment;
                 """)
                 m = cursor.fetchone()
+
+                cursor.execute("""
+                    SELECT
+                        COUNT(*) FILTER (WHERE payout_status = 'PENDING' AND payment_status = 'PAID') as pkg_pending_cnt,
+                        COALESCE(SUM(payout_amount) FILTER (WHERE payout_status = 'PENDING' AND payment_status = 'PAID'), 0) as pkg_pending_tot,
+                        COUNT(*) FILTER (WHERE payout_status = 'PAID' AND payment_status = 'PAID') as pkg_paid_cnt,
+                        COALESCE(SUM(payout_amount) FILTER (WHERE payout_status = 'PAID' AND payment_status = 'PAID'), 0) as pkg_paid_tot,
+                        COUNT(*) FILTER (WHERE payment_status = 'PAID') as pkg_total
+                    FROM nutritionist_nutritionistpackagepurchase;
+                """)
+                pm = cursor.fetchone() or (0, 0, 0, 0, 0)
+
                 metrics = {
-                    "pending_payouts_count": m[0] or 0,
-                    "pending_payouts_total": float(m[1] or 0),
-                    "paid_payouts_count": m[2] or 0,
-                    "paid_payouts_total": float(m[3] or 0),
+                    "pending_payouts_count": (m[0] or 0) + (pm[0] or 0),
+                    "pending_payouts_total": float(m[1] or 0) + float(pm[1] or 0),
+                    "paid_payouts_count": (m[2] or 0) + (pm[2] or 0),
+                    "paid_payouts_total": float(m[3] or 0) + float(pm[3] or 0),
                     "pending_refunds_count": m[4] or 0,
                     "pending_refunds_total": float(m[5] or 0),
                     "refunded_count": m[6] or 0,
                     "refunded_total": float(m[7] or 0),
-                    "total_records": m[8] or 0,
+                    "total_records": (m[8] or 0) + (pm[4] or 0),
                 }
 
-                # 2. Build Filtered Query
-                where_clauses = ["1=1"]
-                params = []
+                # 2. Build Filtered Queries
+                combined_results = []
 
-                if view_type == "payouts":
-                    where_clauses.append("(a.payout_amount > 0 OR a.payout_status IN ('PENDING', 'PAID'))")
-                elif view_type == "refunds":
-                    where_clauses.append("(a.refund_amount > 0 OR a.payment_status IN ('PENDING_REFUND', 'REFUNDED') OR a.status = 'CANCELLED')")
+                if source_filter in ("all", "appointments"):
+                    where_clauses = ["1=1"]
+                    params = []
 
-                if status_filter != "ALL":
+                    if view_type == "payouts":
+                        where_clauses.append("(a.payout_amount > 0 OR a.payout_status IN ('PENDING', 'PAID'))")
+                    elif view_type == "refunds":
+                        where_clauses.append("(a.refund_amount > 0 OR a.payment_status IN ('PENDING_REFUND', 'REFUNDED') OR a.status = 'CANCELLED')")
+
+                    if status_filter != "ALL":
+                        if status_filter in ["PAID", "PENDING", "CANCELLED", "HOLD"]:
+                            where_clauses.append("UPPER(COALESCE(a.payout_status, 'PENDING')) = %s")
+                            params.append(status_filter)
+                        elif status_filter in ["PENDING_REFUND", "REFUNDED"]:
+                            where_clauses.append("UPPER(a.payment_status) = %s")
+                            params.append(status_filter)
+
+                    if date_from and date_to:
+                        where_clauses.append("COALESCE(a.slot_date, DATE(a.created_at)) BETWEEN %s AND %s")
+                        params.extend([date_from, date_to])
+                    elif date_from:
+                        where_clauses.append("COALESCE(a.slot_date, DATE(a.created_at)) >= %s")
+                        params.append(date_from)
+                    elif date_to:
+                        where_clauses.append("COALESCE(a.slot_date, DATE(a.created_at)) <= %s")
+                        params.append(date_to)
+
+                    if search:
+                        where_clauses.append("""
+                            (p.full_name ILIKE %s OR p.email ILIKE %s OR 
+                             n.full_name ILIKE %s OR n.email ILIKE %s OR 
+                             CAST(a.id AS TEXT) ILIKE %s OR 
+                             COALESCE(a.payout_transaction_ref, '') ILIKE %s)
+                        """)
+                        s = f"%{search}%"
+                        params.extend([s, s, s, s, s, s])
+
+                    where_sql = " AND ".join(where_clauses)
+                    cursor.execute(f"""
+                        SELECT 
+                            a.id, a.slot_date, a.slot_start_time, a.appointment_category, a.appointment_type,
+                            a.status, COALESCE(a.fee_amount, 0), a.payment_status,
+                            COALESCE(a.payout_status, 'PENDING') as payout_status,
+                            COALESCE(a.payout_amount, 0), a.payout_transaction_ref, a.payout_marked_at,
+                            COALESCE(a.refund_amount, 0), a.refund_notes, a.refunded_at,
+                            a.cancelled_by, a.cancellation_reason, a.created_at,
+                            p.id as patient_id, COALESCE(p.full_name, 'Patient') as patient_name,
+                            COALESCE(p.email, '') as patient_email, COALESCE(p.phone_number, '') as patient_phone,
+                            n.id as nutri_id, COALESCE(n.full_name, 'Nutritionist') as nutri_name,
+                            COALESCE(n.email, '') as nutri_email, COALESCE(n.phone_number, '') as nutri_phone,
+                            COALESCE(a.commission_rate, 5.00) as commission_rate,
+                            COALESCE(a.commission_amount, 0.00) as commission_amount
+                        FROM appointments_appointment a
+                        LEFT JOIN user_user p ON a.patient_id = p.id
+                        LEFT JOIN user_user n ON a.nutritionist_id = n.id
+                        WHERE {where_sql}
+                        ORDER BY a.created_at DESC;
+                    """, params)
+                    for r in cursor.fetchall():
+                        fee = float(r[6])
+                        payout = float(r[9])
+                        comm_rate = float(r[26]) if len(r) > 26 and r[26] is not None else 5.0
+                        comm_amount = float(r[27]) if len(r) > 27 and r[27] is not None else 0.0
+                        if comm_amount <= 0 and fee > 0 and payout > 0 and fee > payout:
+                            comm_amount = round(fee - payout, 2)
+                        elif comm_amount <= 0 and fee > 0 and payout == fee:
+                            comm_amount = round(fee * (comm_rate / 100.0), 2)
+                            payout = max(0.0, round(fee - comm_amount, 2))
+                        combined_results.append({
+                            "id": r[0],
+                            "raw_id": r[0],
+                            "source_type": "APPOINTMENT",
+                            "slot_date": str(r[1]) if r[1] else None,
+                            "slot_start_time": str(r[2]) if r[2] else None,
+                            "appointment_category": r[3] or "IN_HOUSE",
+                            "appointment_type": r[4] or "VIRTUAL",
+                            "status": r[5] or "CONFIRMED",
+                            "fee_amount": fee,
+                            "payment_status": r[7] or "UNPAID",
+                            "payout_status": r[8],
+                            "payout_amount": payout,
+                            "commission_rate": comm_rate,
+                            "commission_amount": comm_amount,
+                            "payout_transaction_ref": r[10] or "",
+                            "payout_marked_at": r[11].isoformat() if r[11] else None,
+                            "refund_amount": float(r[12]),
+                            "refund_notes": r[13] or "",
+                            "refunded_at": r[14].isoformat() if r[14] else None,
+                            "cancelled_by": r[15],
+                            "cancellation_reason": r[16],
+                            "created_at": r[17].isoformat() if r[17] else None,
+                            "patient": {"id": r[18], "name": r[19], "email": r[20], "phone": r[21]},
+                            "nutritionist": {"id": r[22], "name": r[23], "email": r[24], "phone": r[25]},
+                        })
+
+                if source_filter in ("all", "packages") and view_type != "refunds":
+                    pkg_where = ["pp.payment_status = 'PAID'"]
+                    pkg_params = []
                     if status_filter in ["PAID", "PENDING", "CANCELLED", "HOLD"]:
-                        where_clauses.append("UPPER(COALESCE(a.payout_status, 'PENDING')) = %s")
-                        params.append(status_filter)
+                        pkg_where.append("UPPER(COALESCE(pp.payout_status, 'PENDING')) = %s")
+                        pkg_params.append(status_filter)
                     elif status_filter in ["PENDING_REFUND", "REFUNDED"]:
-                        where_clauses.append("UPPER(a.payment_status) = %s")
-                        params.append(status_filter)
+                        pkg_where.append("1=0")
 
-                if date_from and date_to:
-                    where_clauses.append("COALESCE(a.slot_date, DATE(a.created_at)) BETWEEN %s AND %s")
-                    params.extend([date_from, date_to])
-                elif date_from:
-                    where_clauses.append("COALESCE(a.slot_date, DATE(a.created_at)) >= %s")
-                    params.append(date_from)
-                elif date_to:
-                    where_clauses.append("COALESCE(a.slot_date, DATE(a.created_at)) <= %s")
-                    params.append(date_to)
+                    if date_from and date_to:
+                        pkg_where.append("DATE(pp.created_at) BETWEEN %s AND %s")
+                        pkg_params.extend([date_from, date_to])
+                    elif date_from:
+                        pkg_where.append("DATE(pp.created_at) >= %s")
+                        pkg_params.append(date_from)
+                    elif date_to:
+                        pkg_where.append("DATE(pp.created_at) <= %s")
+                        pkg_params.append(date_to)
 
-                if search:
-                    where_clauses.append("""
-                        (p.full_name ILIKE %s OR p.email ILIKE %s OR 
-                         n.full_name ILIKE %s OR n.email ILIKE %s OR 
-                         CAST(a.id AS TEXT) ILIKE %s OR 
-                         COALESCE(a.payout_transaction_ref, '') ILIKE %s)
-                    """)
-                    s = f"%{search}%"
-                    params.extend([s, s, s, s, s, s])
+                    if search:
+                        pkg_where.append("""
+                            (p.full_name ILIKE %s OR p.email ILIKE %s OR
+                             n.full_name ILIKE %s OR n.email ILIKE %s OR
+                             pp.package_title ILIKE %s OR
+                             COALESCE(pp.payout_transaction_ref, '') ILIKE %s)
+                        """)
+                        s = f"%{search}%"
+                        pkg_params.extend([s, s, s, s, s, s])
 
-                where_sql = " AND ".join(where_clauses)
+                    pkg_where_sql = " AND ".join(pkg_where)
+                    cursor.execute(f"""
+                        SELECT
+                            pp.id, pp.package_title, pp.package_duration_days, COALESCE(pp.amount, 0),
+                            pp.payment_status, COALESCE(pp.payout_status, 'PENDING'),
+                            COALESCE(pp.payout_amount, 0), COALESCE(pp.commission_rate, 10.00),
+                            COALESCE(pp.commission_amount, 0), COALESCE(pp.payout_transaction_ref, ''),
+                            pp.payout_marked_at, pp.start_date, pp.end_date, pp.status, pp.created_at,
+                            p.id, COALESCE(p.full_name, 'Patient'), COALESCE(p.email, ''), COALESCE(p.phone_number, ''),
+                            n.id, COALESCE(n.full_name, 'Nutritionist'), COALESCE(n.email, ''), COALESCE(n.phone_number, '')
+                        FROM nutritionist_nutritionistpackagepurchase pp
+                        LEFT JOIN user_user p ON pp.patient_id = p.id
+                        LEFT JOIN user_user n ON pp.nutritionist_id = n.id
+                        WHERE {pkg_where_sql}
+                        ORDER BY pp.created_at DESC;
+                    """, pkg_params)
+                    for pr in cursor.fetchall():
+                        combined_results.append({
+                            "id": f"pkg_{pr[0]}",
+                            "raw_id": pr[0],
+                            "source_type": "PACKAGE",
+                            "package_title": pr[1],
+                            "package_duration_days": pr[2],
+                            "slot_date": str(pr[11]) if pr[11] else None,
+                            "slot_start_time": None,
+                            "appointment_category": "PACKAGE",
+                            "appointment_type": f"{pr[2]}d Package",
+                            "status": pr[13] or "ACTIVE",
+                            "fee_amount": float(pr[3] or 0),
+                            "payment_status": pr[4] or "PAID",
+                            "payout_status": pr[5] or "PENDING",
+                            "payout_amount": float(pr[6] or 0),
+                            "commission_rate": float(pr[7] or 10.0),
+                            "commission_amount": float(pr[8] or 0),
+                            "payout_transaction_ref": pr[9] or "",
+                            "payout_marked_at": pr[10].isoformat() if pr[10] else None,
+                            "refund_amount": 0.0,
+                            "refund_notes": "",
+                            "refunded_at": None,
+                            "cancelled_by": None,
+                            "cancellation_reason": None,
+                            "created_at": pr[14].isoformat() if pr[14] else None,
+                            "patient": {"id": pr[15], "name": pr[16], "email": pr[17], "phone": pr[18]},
+                            "nutritionist": {"id": pr[19], "name": pr[20], "email": pr[21], "phone": pr[22]},
+                        })
 
-                # Total count for pagination
-                cursor.execute(f"""
-                    SELECT COUNT(*)
-                    FROM appointments_appointment a
-                    LEFT JOIN user_user p ON a.patient_id = p.id
-                    LEFT JOIN user_user n ON a.nutritionist_id = n.id
-                    WHERE {where_sql};
-                """, params)
-                total_filtered = cursor.fetchone()[0]
-
-                # Data query
-                cursor.execute(f"""
-                    SELECT 
-                        a.id, a.slot_date, a.slot_start_time, a.appointment_category, a.appointment_type,
-                        a.status, COALESCE(a.fee_amount, 0), a.payment_status,
-                        COALESCE(a.payout_status, 'PENDING') as payout_status,
-                        COALESCE(a.payout_amount, 0), a.payout_transaction_ref, a.payout_marked_at,
-                        COALESCE(a.refund_amount, 0), a.refund_notes, a.refunded_at,
-                        a.cancelled_by, a.cancellation_reason, a.created_at,
-                        p.id as patient_id, COALESCE(p.full_name, 'Patient') as patient_name,
-                        COALESCE(p.email, '') as patient_email, COALESCE(p.phone_number, '') as patient_phone,
-                        n.id as nutri_id, COALESCE(n.full_name, 'Nutritionist') as nutri_name,
-                        COALESCE(n.email, '') as nutri_email, COALESCE(n.phone_number, '') as nutri_phone,
-                        COALESCE(a.commission_rate, 5.00) as commission_rate,
-                        COALESCE(a.commission_amount, 0.00) as commission_amount
-                    FROM appointments_appointment a
-                    LEFT JOIN user_user p ON a.patient_id = p.id
-                    LEFT JOIN user_user n ON a.nutritionist_id = n.id
-                    WHERE {where_sql}
-                    ORDER BY a.created_at DESC
-                    LIMIT %s OFFSET %s;
-                """, params + [page_size, offset])
-
-                rows = cursor.fetchall()
-
-            results = []
-            for r in rows:
-                fee = float(r[6])
-                payout = float(r[9])
-                comm_rate = float(r[26]) if len(r) > 26 and r[26] is not None else 5.0
-                comm_amount = float(r[27]) if len(r) > 27 and r[27] is not None else 0.0
-                if comm_amount <= 0 and fee > 0 and payout > 0 and fee > payout:
-                    comm_amount = round(fee - payout, 2)
-                elif comm_amount <= 0 and fee > 0 and payout == fee:
-                    comm_amount = round(fee * (comm_rate / 100.0), 2)
-                    payout = max(0.0, round(fee - comm_amount, 2))
-
-                results.append({
-                    "id": r[0],
-                    "slot_date": str(r[1]) if r[1] else None,
-                    "slot_start_time": str(r[2]) if r[2] else None,
-                    "appointment_category": r[3] or "IN_HOUSE",
-                    "appointment_type": r[4] or "VIRTUAL",
-                    "status": r[5] or "CONFIRMED",
-                    "fee_amount": fee,
-                    "payment_status": r[7] or "UNPAID",
-                    "payout_status": r[8],
-                    "payout_amount": payout,
-                    "commission_rate": comm_rate,
-                    "commission_amount": comm_amount,
-                    "payout_transaction_ref": r[10] or "",
-                    "payout_marked_at": r[11].isoformat() if r[11] else None,
-                    "refund_amount": float(r[12]),
-                    "refund_notes": r[13] or "",
-                    "refunded_at": r[14].isoformat() if r[14] else None,
-                    "cancelled_by": r[15],
-                    "cancellation_reason": r[16],
-                    "created_at": r[17].isoformat() if r[17] else None,
-                    "patient": {
-                        "id": r[18],
-                        "name": r[19],
-                        "email": r[20],
-                        "phone": r[21],
-                    },
-                    "nutritionist": {
-                        "id": r[22],
-                        "name": r[23],
-                        "email": r[24],
-                        "phone": r[25],
-                    }
-                })
+            combined_results.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+            total_filtered = len(combined_results)
+            results = combined_results[offset:offset + page_size]
 
             total_pages = max(1, (total_filtered + page_size - 1) // page_size)
             return Response({
@@ -236,8 +305,15 @@ class PayableDetailUpdateAPI(APIView):
             if not updates:
                 return Response({"error": "No valid fields provided for update"}, status=status.HTTP_400_BAD_REQUEST)
 
-            params.append(pk)
-            query = f"UPDATE appointments_appointment SET {', '.join(updates)} WHERE id = %s RETURNING id;"
+            pk_str = str(pk)
+            is_package = pk_str.startswith("pkg_") or str(data.get("source_type", "")).upper() == "PACKAGE"
+            raw_id = int(pk_str.replace("pkg_", "")) if pk_str.replace("pkg_", "").isdigit() else None
+            if raw_id is None:
+                return Response({"error": "Invalid record ID"}, status=status.HTTP_400_BAD_REQUEST)
+
+            table_name = "nutritionist_nutritionistpackagepurchase" if is_package else "appointments_appointment"
+            params.append(raw_id)
+            query = f"UPDATE {table_name} SET {', '.join(updates)} WHERE id = %s RETURNING id;"
 
             with connection.cursor() as cursor:
                 cursor.execute(query, params)
@@ -304,6 +380,22 @@ class NutritionistPayablesHistoryAPI(APIView):
                 """, [nutri_id])
                 rows = cursor.fetchall()
 
+                # 3. Fetch Package Purchases for this nutritionist
+                cursor.execute("""
+                    SELECT
+                        pp.id, pp.package_title, pp.package_duration_days, COALESCE(pp.amount, 0),
+                        pp.payment_status, COALESCE(pp.payout_status, 'PENDING'),
+                        COALESCE(pp.payout_amount, 0), COALESCE(pp.commission_rate, 10.00),
+                        COALESCE(pp.commission_amount, 0), COALESCE(pp.payout_transaction_ref, ''),
+                        pp.payout_marked_at, pp.start_date, pp.status, pp.created_at,
+                        p.id, COALESCE(p.full_name, 'Patient'), COALESCE(p.email, ''), COALESCE(p.phone_number, '')
+                    FROM nutritionist_nutritionistpackagepurchase pp
+                    LEFT JOIN user_user p ON pp.patient_id = p.id
+                    WHERE pp.nutritionist_id = %s AND pp.payment_status = 'PAID'
+                    ORDER BY pp.created_at DESC;
+                """, [nutri_id])
+                pkg_rows = cursor.fetchall()
+
             records = []
             total_fees = 0.0
             total_commission = 0.0
@@ -348,6 +440,8 @@ class NutritionistPayablesHistoryAPI(APIView):
 
                 records.append({
                     "id": r[0],
+                    "raw_id": r[0],
+                    "source_type": "APPOINTMENT",
                     "slot_date": str(r[1]) if r[1] else None,
                     "slot_start_time": str(r[2]) if r[2] else None,
                     "appointment_category": r[3] or "IN_HOUSE",
@@ -374,6 +468,56 @@ class NutritionistPayablesHistoryAPI(APIView):
                         "phone": r[21],
                     }
                 })
+
+            for pr in pkg_rows:
+                fee = float(pr[3] or 0)
+                payout = float(pr[6] or 0)
+                comm_rate = float(pr[7] or 10.0)
+                comm_amount = float(pr[8] or 0)
+                payout_st = str(pr[5] or "PENDING").upper()
+                total_fees += fee
+                total_commission += comm_amount
+                total_payout_amount += payout
+                if payout_st == "PAID":
+                    paid_payout_total += payout
+                    paid_payout_count += 1
+                elif payout_st == "PENDING":
+                    pending_payout_total += payout
+                    pending_payout_count += 1
+                records.append({
+                    "id": f"pkg_{pr[0]}",
+                    "raw_id": pr[0],
+                    "source_type": "PACKAGE",
+                    "package_title": pr[1],
+                    "package_duration_days": pr[2],
+                    "slot_date": str(pr[11]) if pr[11] else None,
+                    "slot_start_time": None,
+                    "appointment_category": "PACKAGE",
+                    "appointment_type": f"{pr[2]}d Package",
+                    "status": pr[12] or "ACTIVE",
+                    "fee_amount": fee,
+                    "payment_status": pr[4] or "PAID",
+                    "payout_status": payout_st,
+                    "payout_amount": payout,
+                    "commission_rate": comm_rate,
+                    "commission_amount": comm_amount,
+                    "payout_transaction_ref": pr[9] or "",
+                    "payout_marked_at": pr[10].isoformat() if pr[10] else None,
+                    "refund_amount": 0.0,
+                    "refund_notes": "",
+                    "refunded_at": None,
+                    "cancelled_by": None,
+                    "cancellation_reason": None,
+                    "created_at": pr[13].isoformat() if pr[13] else None,
+                    "patient": {
+                        "id": pr[14],
+                        "name": pr[15],
+                        "email": pr[16],
+                        "phone": pr[17],
+                    },
+                })
+
+            records.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
 
             summary = {
                 "total_appointments": len(records),
@@ -417,36 +561,63 @@ class BulkPayableActionAPI(APIView):
             if not appointment_ids or not isinstance(appointment_ids, list):
                 return Response({"error": "No appointment_ids provided"}, status=status.HTTP_400_BAD_REQUEST)
 
-            int_ids = [int(i) for i in appointment_ids if str(i).isdigit()]
-            if not int_ids:
-                return Response({"error": "Invalid appointment_ids"}, status=status.HTTP_400_BAD_REQUEST)
+            appt_ids = []
+            pkg_ids = []
+            for item in appointment_ids:
+                s = str(item)
+                if s.startswith("pkg_") and s[4:].isdigit():
+                    pkg_ids.append(int(s[4:]))
+                elif s.isdigit():
+                    appt_ids.append(int(s))
 
+            if not appt_ids and not pkg_ids:
+                return Response({"error": "Invalid record IDs"}, status=status.HTTP_400_BAD_REQUEST)
+
+            rows = []
+            total_amount = 0.0
             with connection.cursor() as cursor:
                 if action == "PAYOUT":
-                    query = """
-                        UPDATE appointments_appointment
-                        SET payout_status = %s,
-                            payout_marked_at = %s,
-                            payout_transaction_ref = COALESCE(NULLIF(%s, ''), payout_transaction_ref)
-                        WHERE id = ANY(%s)
-                        RETURNING id, COALESCE(payout_amount, fee_amount, 0);
-                    """
-                    cursor.execute(query, [target_status, now_utc, transaction_ref, int_ids])
-                    rows = cursor.fetchall()
-                    total_amount = sum(float(r[1]) for r in rows)
+                    if appt_ids:
+                        query = """
+                            UPDATE appointments_appointment
+                            SET payout_status = %s,
+                                payout_marked_at = %s,
+                                payout_transaction_ref = COALESCE(NULLIF(%s, ''), payout_transaction_ref)
+                            WHERE id = ANY(%s)
+                            RETURNING id, COALESCE(payout_amount, fee_amount, 0);
+                        """
+                        cursor.execute(query, [target_status, now_utc, transaction_ref, appt_ids])
+                        r1 = cursor.fetchall()
+                        rows.extend(r1)
+                        total_amount += sum(float(r[1]) for r in r1)
+                    if pkg_ids:
+                        query_pkg = """
+                            UPDATE nutritionist_nutritionistpackagepurchase
+                            SET payout_status = %s,
+                                payout_marked_at = %s,
+                                payout_transaction_ref = COALESCE(NULLIF(%s, ''), payout_transaction_ref)
+                            WHERE id = ANY(%s)
+                            RETURNING id, COALESCE(payout_amount, amount, 0);
+                        """
+                        cursor.execute(query_pkg, [target_status, now_utc, transaction_ref, pkg_ids])
+                        r2 = cursor.fetchall()
+                        rows.extend([(f"pkg_{r[0]}", r[1]) for r in r2])
+                        total_amount += sum(float(r[1]) for r in r2)
 
                 elif action == "REFUND":
-                    query = """
-                        UPDATE appointments_appointment
-                        SET payment_status = %s,
-                            refunded_at = %s,
-                            refund_notes = COALESCE(NULLIF(%s, ''), refund_notes)
-                        WHERE id = ANY(%s)
-                        RETURNING id, COALESCE(refund_amount, fee_amount, 0);
-                    """
-                    cursor.execute(query, [target_status, now_utc, notes or transaction_ref, int_ids])
-                    rows = cursor.fetchall()
-                    total_amount = sum(float(r[1]) for r in rows)
+                    if appt_ids:
+                        query = """
+                            UPDATE appointments_appointment
+                            SET payment_status = %s,
+                                refunded_at = %s,
+                                refund_notes = COALESCE(NULLIF(%s, ''), refund_notes)
+                            WHERE id = ANY(%s)
+                            RETURNING id, COALESCE(refund_amount, fee_amount, 0);
+                        """
+                        cursor.execute(query, [target_status, now_utc, notes or transaction_ref, appt_ids])
+                        r1 = cursor.fetchall()
+                        rows.extend(r1)
+                        total_amount += sum(float(r[1]) for r in r1)
 
                 else:
                     return Response({"error": f"Unsupported action '{action}'. Supported: PAYOUT, REFUND"}, status=status.HTTP_400_BAD_REQUEST)

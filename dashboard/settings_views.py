@@ -10,7 +10,11 @@ def _ensure_expert_pricing_columns(cursor):
         ALTER TABLE nutritionist_inhousepricingconfig
         ADD COLUMN IF NOT EXISTS expert_fixed_pricing_enabled BOOLEAN DEFAULT FALSE,
         ADD COLUMN IF NOT EXISTS expert_online_price NUMERIC(10, 2) DEFAULT 999.00,
-        ADD COLUMN IF NOT EXISTS expert_offline_price NUMERIC(10, 2) DEFAULT 999.00;
+        ADD COLUMN IF NOT EXISTS expert_offline_price NUMERIC(10, 2) DEFAULT 999.00,
+        ADD COLUMN IF NOT EXISTS package_inhouse_commission_percent NUMERIC(5, 2) DEFAULT 10.00,
+        ADD COLUMN IF NOT EXISTS package_expert_commission_percent NUMERIC(5, 2) DEFAULT 10.00;
+        ALTER TABLE nutritionist_nutritionistprofile
+        ADD COLUMN IF NOT EXISTS custom_package_commission_percent NUMERIC(5, 2);
     """)
 
 
@@ -35,7 +39,9 @@ class InhousePricingSettingsAPI(APIView):
                            COALESCE(expert_commission_percent, 5.00) as expert_commission_percent,
                            COALESCE(expert_fixed_pricing_enabled, false) as expert_fixed_pricing_enabled,
                            COALESCE(expert_online_price, 999.00) as expert_online_price,
-                           COALESCE(expert_offline_price, 999.00) as expert_offline_price
+                           COALESCE(expert_offline_price, 999.00) as expert_offline_price,
+                           COALESCE(package_inhouse_commission_percent, 10.00) as package_inhouse_commission_percent,
+                           COALESCE(package_expert_commission_percent, 10.00) as package_expert_commission_percent
                     FROM nutritionist_inhousepricingconfig
                     ORDER BY id ASC
                     LIMIT 1;
@@ -74,6 +80,8 @@ class InhousePricingSettingsAPI(APIView):
                     "expert_fixed_pricing_enabled": bool(cfg_row[8]) if len(cfg_row) > 8 and cfg_row[8] is not None else False,
                     "expert_online_price": float(cfg_row[9]) if len(cfg_row) > 9 and cfg_row[9] is not None else 999.0,
                     "expert_offline_price": float(cfg_row[10]) if len(cfg_row) > 10 and cfg_row[10] is not None else 999.0,
+                    "package_inhouse_commission_percent": float(cfg_row[11]) if len(cfg_row) > 11 and cfg_row[11] is not None else 10.0,
+                    "package_expert_commission_percent": float(cfg_row[12]) if len(cfg_row) > 12 and cfg_row[12] is not None else 10.0,
                 }
 
                 # 2. Executive Metrics & Alignment Analysis
@@ -118,7 +126,8 @@ class InhousePricingSettingsAPI(APIView):
                         COALESCE(np.is_offline_available, true) as is_offline_available,
                         np.updated_at,
                         LOWER(COALESCE(np.nutritionist_type, 'inhouse')) as nutritionist_type,
-                        np.custom_commission_percent
+                        np.custom_commission_percent,
+                        np.custom_package_commission_percent
                     FROM nutritionist_nutritionistprofile np
                     JOIN user_user u ON np.user_id = u.id
                     WHERE 1=1
@@ -141,6 +150,7 @@ class InhousePricingSettingsAPI(APIView):
                     offline = float(r[8])
                     nutri_type = r[13]
                     custom_comm = float(r[14]) if r[14] is not None else None
+                    custom_pkg_comm = float(r[15]) if len(r) > 15 and r[15] is not None else None
 
                     if custom_comm is not None:
                         effective_comm = custom_comm
@@ -148,6 +158,13 @@ class InhousePricingSettingsAPI(APIView):
                     else:
                         effective_comm = config["expert_commission_percent"] if nutri_type == "expert" else config["platform_commission_percent"]
                         has_custom_comm = False
+
+                    if custom_pkg_comm is not None:
+                        effective_pkg_comm = custom_pkg_comm
+                        has_custom_pkg_comm = True
+                    else:
+                        effective_pkg_comm = config["package_expert_commission_percent"] if nutri_type == "expert" else config["package_inhouse_commission_percent"]
+                        has_custom_pkg_comm = False
 
                     if nutri_type == "inhouse":
                         is_aligned = (online == config["online_price"] and offline == config["offline_price"])
@@ -174,6 +191,9 @@ class InhousePricingSettingsAPI(APIView):
                         "custom_commission_percent": custom_comm,
                         "effective_commission_percent": effective_comm,
                         "has_custom_commission": has_custom_comm,
+                        "custom_package_commission_percent": custom_pkg_comm,
+                        "effective_package_commission_percent": effective_pkg_comm,
+                        "has_custom_package_commission": has_custom_pkg_comm,
                         "is_compliant": is_aligned,
                     }
 
@@ -210,6 +230,8 @@ class InhousePricingSettingsAPI(APIView):
             raw_offline = request.data.get("offline_price")
             raw_commission = request.data.get("platform_commission_percent", 5.0)
             raw_expert_commission = request.data.get("expert_commission_percent", 5.0)
+            raw_pkg_inhouse_comm = request.data.get("package_inhouse_commission_percent", 10.0)
+            raw_pkg_expert_comm = request.data.get("package_expert_commission_percent", 10.0)
             auto_apply = request.data.get("auto_apply_to_all", True)
             apply_to_existing = request.data.get("apply_to_existing", True)
 
@@ -229,6 +251,8 @@ class InhousePricingSettingsAPI(APIView):
                 offline_price = Decimal(str(raw_offline))
                 commission_percent = Decimal(str(raw_commission if raw_commission is not None else 5.0))
                 expert_commission_percent = Decimal(str(raw_expert_commission if raw_expert_commission is not None else 5.0))
+                pkg_inhouse_comm = Decimal(str(raw_pkg_inhouse_comm if raw_pkg_inhouse_comm is not None else 10.0))
+                pkg_expert_comm = Decimal(str(raw_pkg_expert_comm if raw_pkg_expert_comm is not None else 10.0))
                 expert_online_price = Decimal(str(raw_expert_online if raw_expert_online is not None else 999.0))
                 expert_offline_price = Decimal(str(raw_expert_offline if raw_expert_offline is not None else 999.0))
             except Exception:
@@ -243,7 +267,12 @@ class InhousePricingSettingsAPI(APIView):
                     "message": "Prices cannot be negative."
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-            if commission_percent < 0 or commission_percent > 100 or expert_commission_percent < 0 or expert_commission_percent > 100:
+            if (
+                commission_percent < 0 or commission_percent > 100
+                or expert_commission_percent < 0 or expert_commission_percent > 100
+                or pkg_inhouse_comm < 0 or pkg_inhouse_comm > 100
+                or pkg_expert_comm < 0 or pkg_expert_comm > 100
+            ):
                 return Response({
                     "status": "error",
                     "message": "Commission percentages must be between 0% and 100%."
@@ -255,15 +284,17 @@ class InhousePricingSettingsAPI(APIView):
                 # 1. Update or Insert Config Record (id=1)
                 cursor.execute("""
                     INSERT INTO nutritionist_inhousepricingconfig 
-                        (id, title, online_price, offline_price, auto_apply_to_all, platform_commission_percent, expert_commission_percent, expert_fixed_pricing_enabled, expert_online_price, expert_offline_price, updated_at)
+                        (id, title, online_price, offline_price, auto_apply_to_all, platform_commission_percent, expert_commission_percent, package_inhouse_commission_percent, package_expert_commission_percent, expert_fixed_pricing_enabled, expert_online_price, expert_offline_price, updated_at)
                     VALUES 
-                        (1, 'Platform Consultation Rates & Commission', %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                        (1, 'Platform Consultation Rates & Commission', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                     ON CONFLICT (id) DO UPDATE SET
                         online_price = EXCLUDED.online_price,
                         offline_price = EXCLUDED.offline_price,
                         auto_apply_to_all = EXCLUDED.auto_apply_to_all,
                         platform_commission_percent = EXCLUDED.platform_commission_percent,
                         expert_commission_percent = EXCLUDED.expert_commission_percent,
+                        package_inhouse_commission_percent = EXCLUDED.package_inhouse_commission_percent,
+                        package_expert_commission_percent = EXCLUDED.package_expert_commission_percent,
                         expert_fixed_pricing_enabled = EXCLUDED.expert_fixed_pricing_enabled,
                         expert_online_price = EXCLUDED.expert_online_price,
                         expert_offline_price = EXCLUDED.expert_offline_price,
@@ -271,6 +302,7 @@ class InhousePricingSettingsAPI(APIView):
                 """, [
                     online_price, offline_price, bool(auto_apply),
                     commission_percent, expert_commission_percent,
+                    pkg_inhouse_comm, pkg_expert_comm,
                     expert_fixed_pricing_enabled, expert_online_price, expert_offline_price
                 ])
 
@@ -316,6 +348,8 @@ class InhousePricingSettingsAPI(APIView):
                     "offline_price": float(offline_price),
                     "platform_commission_percent": float(commission_percent),
                     "expert_commission_percent": float(expert_commission_percent),
+                    "package_inhouse_commission_percent": float(pkg_inhouse_comm),
+                    "package_expert_commission_percent": float(pkg_expert_comm),
                     "auto_apply_to_all": bool(auto_apply),
                     "expert_fixed_pricing_enabled": expert_fixed_pricing_enabled,
                     "expert_online_price": float(expert_online_price),
@@ -347,6 +381,8 @@ class PractitionerPricingUpdateAPI(APIView):
             offline_price = data.get("offline_price")
             custom_commission = data.get("custom_commission_percent")
             use_default_commission = data.get("use_default_commission", False)
+            custom_pkg_commission = data.get("custom_package_commission_percent")
+            use_default_pkg_commission = data.get("use_default_package_commission", False)
 
             with connection.cursor() as cursor:
                 # Find by profile id or user_id
@@ -388,6 +424,15 @@ class PractitionerPricingUpdateAPI(APIView):
                         return Response({"status": "error", "message": "Commission percentage must be between 0% and 100%."}, status=status.HTTP_400_BAD_REQUEST)
                     updates.append("custom_commission_percent = %s")
                     params.append(c_val)
+
+                if use_default_pkg_commission:
+                    updates.append("custom_package_commission_percent = NULL")
+                elif custom_pkg_commission is not None and str(custom_pkg_commission).strip() != "":
+                    cp_val = Decimal(str(custom_pkg_commission))
+                    if cp_val < 0 or cp_val > 100:
+                        return Response({"status": "error", "message": "Package commission percentage must be between 0% and 100%."}, status=status.HTTP_400_BAD_REQUEST)
+                    updates.append("custom_package_commission_percent = %s")
+                    params.append(cp_val)
 
                 if updates:
                     updates.append("updated_at = NOW()")
