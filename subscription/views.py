@@ -410,3 +410,144 @@ class PlanDurationTrackingAPI(APIView):
 
 def get_subscription_plan(request):
     return JsonResponse({"status": True, "plan": "Active", "upgrade": False})
+
+
+# --------- ADMIN UPGRADE / ASSIGN PLAN TO USER OR NUTRITIONIST ---------
+class AdminAssignUserPlanAPI(APIView):
+    """
+    Allows an administrator to upgrade or assign any available subscription plan
+    to a patient or nutritionist. Updates subscriptions_usersubscription,
+    user_user.plan, and optionally records a billing ledger entry.
+    """
+    def post(self, request):
+        try:
+            user_id = request.data.get("user_id")
+            plan_id = request.data.get("plan_id")
+            record_payment = bool(request.data.get("record_payment", False))
+            custom_amount = request.data.get("amount")
+
+            if not user_id or not plan_id:
+                return Response(
+                    {"error": "Both user_id and plan_id are required."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            now_dt = datetime.now(timezone.utc)
+            start_date = now_dt.date()
+
+            with connection.cursor() as cursor:
+                # 1. Verify target user exists
+                cursor.execute(
+                    "SELECT id, full_name, email, role FROM user_user WHERE id = %s;",
+                    [user_id],
+                )
+                u_row = cursor.fetchone()
+                if not u_row:
+                    return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+                user_name = u_row[1] or u_row[2] or f"User #{user_id}"
+
+                # 2. Verify target plan exists
+                cursor.execute(
+                    """
+                    SELECT id, name, COALESCE(price, 0), COALESCE(duration_days, 30),
+                           COALESCE(appointment_allowed, false),
+                           COALESCE(inhouse_consults, 0), COALESCE(expert_consults, 0),
+                           COALESCE(plan_type, 'patient')
+                    FROM subscriptions_plan
+                    WHERE id = %s;
+                    """,
+                    [plan_id],
+                )
+                p_row = cursor.fetchone()
+                if not p_row:
+                    return Response({"error": "Subscription plan not found."}, status=status.HTTP_404_NOT_FOUND)
+
+                plan_name = p_row[1]
+                plan_price = int(p_row[2] or 0)
+                duration_days = max(1, int(p_row[3] or 30))
+                appointment_allowed = bool(p_row[4])
+                inhouse_consults = int(p_row[5] or 0)
+                expert_consults = int(p_row[6] or 0)
+                plan_type = p_row[7]
+
+                end_date = start_date + timedelta(days=duration_days)
+                consult_limit = max(inhouse_consults, expert_consults) if appointment_allowed else 0
+
+                # 3. Deactivate any existing active subscriptions for this user
+                cursor.execute(
+                    "UPDATE subscriptions_usersubscription SET is_active = false WHERE user_id = %s AND is_active = true;",
+                    [user_id],
+                )
+
+                # 4. Insert new active subscription
+                cursor.execute(
+                    """
+                    INSERT INTO subscriptions_usersubscription
+                        (user_id, plan_id, start_date, end_date, remaining_inhouse, remaining_expert, is_active, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, true, %s)
+                    RETURNING id;
+                    """,
+                    [user_id, plan_id, start_date, end_date, consult_limit, consult_limit, now_dt],
+                )
+                new_sub_id = cursor.fetchone()[0]
+
+                # 5. Sync user_user.plan field
+                cursor.execute(
+                    "UPDATE user_user SET plan = %s WHERE id = %s;",
+                    [plan_name, user_id],
+                )
+
+                # 6. Optionally record payment ledger entry
+                payment_id = None
+                if record_payment:
+                    amt = int(float(custom_amount)) if custom_amount is not None and str(custom_amount).strip() != "" else plan_price
+                    order_ref = f"ADMIN-UPG-{user_id}-{int(now_dt.timestamp())}"
+                    cursor.execute(
+                        """
+                        INSERT INTO subscriptions_payment
+                            (user_id, plan_id, amount, status, razorpay_order_id, payment_type, is_consumed, created_at)
+                        VALUES (%s, %s, %s, 'success', %s, 'admin_upgrade', true, %s)
+                        RETURNING id;
+                        """,
+                        [user_id, plan_id, amt, order_ref, now_dt],
+                    )
+                    payment_id = cursor.fetchone()[0]
+
+                # 7. Emit real-time admin notification
+                try:
+                    from notifications.utils import notify_plan_purchased
+                    notify_plan_purchased(
+                        user_id=user_id,
+                        user_name=user_name,
+                        plan_name=plan_name,
+                        amount=int(float(custom_amount)) if record_payment and custom_amount is not None and str(custom_amount).strip() != "" else (plan_price if record_payment else 0),
+                        payment_id=payment_id or new_sub_id,
+                    )
+                except Exception as notif_err:
+                    print(f"[Admin Plan Upgrade Notification Warning]: {notif_err}")
+
+            return Response(
+                {
+                    "status": "success",
+                    "message": f"Successfully upgraded {user_name} to '{plan_name}' (valid till {end_date.isoformat()}).",
+                    "subscription": {
+                        "id": new_sub_id,
+                        "user_id": int(user_id),
+                        "plan_id": int(plan_id),
+                        "plan_name": plan_name,
+                        "plan_type": plan_type,
+                        "price": plan_price,
+                        "duration_days": duration_days,
+                        "start_date": start_date.isoformat(),
+                        "end_date": end_date.isoformat(),
+                        "remaining_inhouse": consult_limit,
+                        "remaining_expert": consult_limit,
+                        "is_active": True,
+                    },
+                    "payment_id": payment_id,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        except Exception as e:
+            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
